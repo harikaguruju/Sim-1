@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Robot — Auto-replan + Bug fallback</title>
+  <style>
+    :root{--glass:rgba(0,0,0,.6);--ok:#22c55e;--bad:#ef4444}
+    html,body{margin:0;height:100%;overflow:hidden;background:#333;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial}
+    canvas{display:block}
+    .bar{position:absolute;left:12px;right:12px;top:12px;display:flex;gap:12px;justify-content:space-between;align-items:center}
+    .left,.right{background:var(--glass);color:#fff;padding:12px 16px;border-radius:12px}
+    .title{font-weight:900;font-size:28px;margin-bottom:6px}
+    .hint{opacity:.95}
+    .pill{padding:8px 14px;border-radius:999px;border:2px solid #555;font-weight:900}
+    .ok{border-color:var(--ok)} .bad{border-color:var(--bad)}
+    #hud{position:absolute;left:12px;bottom:12px;color:#fff;background:var(--glass);padding:10px 14px;border-radius:10px;font-weight:800;font-size:18px}
+  </style>
+  <script type="importmap">
+  {"imports":{
+    "three":"https://unpkg.com/three@0.128.0/build/three.module.js",
+    "three/examples/jsm/controls/OrbitControls.js":"https://unpkg.com/three@0.128.0/examples/jsm/controls/OrbitControls.js"
+  }}
+  </script>
+</head>
+<body>
+  <div class="bar">
+    <div class="left">
+      <div class="title">Robot Simulator</div>
+      <div class="hint">Autonomous: visits all corners; if stuck ➜ replan A*; if still stuck ➜ wall-follow (Bug) to regain line-of-sight, then resume path.</div>
+    </div>
+    <div id="wsBadge" class="right pill">WS: connecting…</div>
+  </div>
+  <div id="hud">Blocked: <span id="blockedN">0</span> · Replans: <span id="replanN">0</span> · Mode: <span id="modeN">path</span></div>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+
+  // ===== Scene
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x3e3e3e);
+  const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, .1, 2000);
+  camera.position.set(0, 70, 120); camera.lookAt(0,0,0);
+  const renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(innerWidth, innerHeight);
+  document.body.appendChild(renderer.domElement);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true; controls.dampingFactor = .05;
+  scene.add(new THREE.AmbientLight(0xffffff,.65));
+  const dl = new THREE.DirectionalLight(0xffffff,.9); dl.position.set(40,80,30); scene.add(dl);
+
+  // ===== Floor
+  const floorW=220,floorH=160;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(floorW,floorH),
+    new THREE.MeshStandardMaterial({color:0xeeeeee}));
+  floor.rotation.x=-Math.PI/2; scene.add(floor);
+
+  // ===== Obstacles
+  const obstacles=[]; const boxGeo=new THREE.BoxGeometry(10,10,10);
+  function addCube(x,z,c=0x00ff66){
+    const m=new THREE.Mesh(boxGeo,new THREE.MeshStandardMaterial({color:c}));
+    m.position.set(x,5,z); m.boundingBox=new THREE.Box3().setFromObject(m);
+    scene.add(m); obstacles.push(m);
+  }
+  [[-60,-10],[-40,-6],[-20,-18],[-2,-8],[16,-22],[40,-12],[58,-10],[46,8],[24,10],[4,16],
+   [-14,14],[-36,12],[-8,-34],[14,-30],[36,-32],[54,-26],[-28,30],[-8,26],[12,28],[30,26],[48,24]]
+   .forEach(([x,z])=>addCube(x,z));
+
+  // ===== Robot
+  const robot=new THREE.Group();
+  const body=new THREE.Mesh(new THREE.BoxGeometry(6,10,4),
+    new THREE.MeshStandardMaterial({color:0xffb300,metalness:.25,roughness:.5}));
+  body.position.y=5; robot.add(body);
+  const head=new THREE.Mesh(new THREE.SphereGeometry(1.8,24,24),
+    new THREE.MeshStandardMaterial({color:0xfff0e0}));
+  head.position.y=11; robot.add(head);
+  scene.add(robot);
+  let robotBox=new THREE.Box3().setFromObject(robot);
+  const updateRobotBox=()=>robotBox.setFromObject(robot);
+
+  // ===== Corners & flags
+  const HALF_W=floorW/2-15, HALF_H=floorH/2-15;
+  const CORNERS=[
+    new THREE.Vector3( HALF_W,0, HALF_H),
+    new THREE.Vector3(-HALF_W,0, HALF_H),
+    new THREE.Vector3(-HALF_W,0,-HALF_H),
+    new THREE.Vector3( HALF_W,0,-HALF_H),
+  ];
+  function flag(color){ const g=new THREE.Group();
+    const pole=new THREE.Mesh(new THREE.CylinderGeometry(.8,.8,12,16),new THREE.MeshStandardMaterial({color:0xffffff}));
+    pole.position.y=6; const cloth=new THREE.Mesh(new THREE.BoxGeometry(7,3,.3),new THREE.MeshStandardMaterial({color}));
+    cloth.position.set(4,10,0); g.add(pole,cloth); return g; }
+  CORNERS.forEach(v=>{const f=flag(0x00e5ff);f.position.set(v.x,0,v.z);scene.add(f);});
+  const targetFlag=flag(0xff00cc); scene.add(targetFlag);
+
+  // ===== Optional WS badge
+  const wsBadge=document.getElementById('wsBadge');
+  const setWS=(ok,msg)=>{wsBadge.classList.toggle('ok',ok);wsBadge.classList.toggle('bad',!ok);wsBadge.textContent=`WS: ${msg}`;}
+  let ws=null; try{ ws=new WebSocket("ws://127.0.0.1:55002"); ws.onopen=()=>setWS(true,"connected");
+    ws.onerror=ws.onclose=()=>setWS(false,"offline");
+  }catch{ setWS(false,"offline"); }
+
+  // ===== Helpers
+  const clampToFloor=(v)=>{v.x=THREE.MathUtils.clamp(v.x,-floorW/2+6,floorW/2-6);v.z=THREE.MathUtils.clamp(v.z,-floorH/2+6,floorH/2-6);return v;}
+  const yawTo=(v)=>Math.atan2(v.x-robot.position.x, v.z-robot.position.z);
+  const angDelta=(a,b)=>{let d=a-b;while(d> Math.PI)d-=2*Math.PI;while(d<-Math.PI)d+=2*Math.PI;return d;}
+  const CLEAR_MARGIN=0.6;
+  function wouldCollideAt(pos){
+    const save=robot.position.clone(); robot.position.copy(pos); updateRobotBox();
+    let hit=false; for(const o of obstacles){ const bb=o.boundingBox.clone().expandByScalar(CLEAR_MARGIN);
+      if(robotBox.intersectsBox(bb)){hit=true;break;} }
+    robot.position.copy(save); updateRobotBox(); return hit;
+  }
+  function segmentClear(a,b,step=2.0){
+    const delta=new THREE.Vector3().subVectors(b,a);
+    const len=delta.length(), dir=delta.normalize();
+    for(let d=0; d<=len; d+=step){
+      const p=clampToFloor(new THREE.Vector3().copy(a).addScaledVector(dir,d));
+      if(wouldCollideAt(p)) return false;
+    }
+    return true;
+  }
+  function nearestObstacleInfo(){
+    let best=null, bestD=1e9;
+    for(const o of obstacles){
+      const c=o.position; const d=Math.hypot(c.x-robot.position.x, c.z-robot.position.z);
+      if(d<bestD){bestD=d; best=o;}
+    }
+    return best?{center:best.position.clone(),dist:bestD}:null;
+  }
+  function scanFreeYaw(base,stepDeg=6,maxDeg=180,stepDist=2.6){
+    const step=THREE.MathUtils.degToRad(stepDeg), max=THREE.MathUtils.degToRad(maxDeg);
+    for(let k=0;k<=max/step;k++){
+      for(const s of [+1,-1]){
+        const yaw=base+s*k*step;
+        const dir=new THREE.Vector3(Math.sin(yaw),0,Math.cos(yaw));
+        const p=clampToFloor(robot.position.clone().add(dir.multiplyScalar(stepDist)));
+        if(!wouldCollideAt(p)) return yaw;
+      }
+    } return null;
+  }
+
+  // ===== A* grid + smoothing
+  const CELL=10, GX=Math.floor(floorW/CELL), GZ=Math.floor(floorH/CELL);
+  const ORG=new THREE.Vector3(-floorW/2 + CELL/2,0,-floorH/2 + CELL/2);
+  const cellToWorld=(i,j)=>new THREE.Vector3(ORG.x+i*CELL,0,ORG.z+j*CELL);
+  const worldToCell=(x,z)=>({ix:Math.round((x-ORG.x)/CELL), iz:Math.round((z-ORG.z)/CELL)});
+  const inGrid=(i,j)=>i>=0&&j>=0&&i<GX&&j<GZ;
+  function cellBlocked(i,j){
+    if(!inGrid(i,j)) return true;
+    const p=cellToWorld(i,j);
+    for(const o of obstacles){
+      const bb=o.boundingBox.clone().expandByScalar(2.2); // inflated
+      if(p.x>=bb.min.x&&p.x<=bb.max.x&&p.z>=bb.min.z&&p.z<=bb.max.z) return true;
+    }
+    return false;
+  }
+  function nearestFreeCell(i,j,rad=4){
+    if(!cellBlocked(i,j)) return {ix:i,iz:j};
+    for(let r=1;r<=rad;r++){
+      for(let dx=-r;dx<=r;dx++)for(let dz=-r;dz<=r;dz++){
+        const x=i+dx,z=j+dz; if(!inGrid(x,z)) continue;
+        if(!cellBlocked(x,z)) return {ix:x,iz:z};
+      }
+    }
+    return null;
+  }
+  function smoothPath(pts){
+    if(!pts || pts.length<=2) return pts||[];
+    const out=[pts[0]]; let i=0;
+    while(i<pts.length-1){
+      let j=pts.length-1;
+      while(j>i+1 && !segmentClear(pts[i],pts[j])) j--;
+      out.push(pts[j]); i=j;
+    }
+    return out;
+  }
+  function planAStar(from,to){
+    const s0=worldToCell(from.x,from.z), g0=worldToCell(to.x,to.z);
+    const S=nearestFreeCell(s0.ix,s0.iz)||s0, G=nearestFreeCell(g0.ix,g0.iz)||g0;
+    const key=(i,j)=>`${i},${j}`, open=new Map(), closed=new Set(), pq=[];
+    const push=n=>{pq.push(n); pq.sort((a,b)=>a.f-b.f);}
+    const h=(i,j)=>Math.hypot(G.ix-i,G.iz-j);
+    const start={ix:S.ix,iz:S.iz,g:0,f:h(S.ix,S.iz),parent:null}; open.set(key(S.ix,S.iz),start); push(start);
+    const N=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
+    while(pq.length){
+      const cur=pq.shift(); open.delete(key(cur.ix,cur.iz));
+      const ck=key(cur.ix,cur.iz); if(closed.has(ck)) continue; closed.add(ck);
+      if(cur.ix===G.ix && cur.iz===G.iz){
+        const cells=[]; let n=cur; while(n){cells.push([n.ix,n.iz]); n=n.parent;}
+        cells.reverse();
+        const pts = smoothPath(cells.map(([i,j])=>cellToWorld(i,j)));
+        return pts;
+      }
+      for(const [dx,dz] of N){
+        const nx=cur.ix+dx, nz=cur.iz+dz;
+        if(!inGrid(nx,nz)||cellBlocked(nx,nz)) continue;
+        const nk=key(nx,nz); if(closed.has(nk)) continue;
+        const step=(dx===0||dz===0)?1:Math.SQRT2, g=cur.g+step, f=g+h(nx,nz);
+        const prev=open.get(nk);
+        if(!prev||g<prev.g){const node={ix:nx,iz:nz,g,f,parent:cur};open.set(nk,node);push(node);}
+      }
+    }
+    return null;
+  }
+
+  // ===== Behaviour state
+  const hudB=document.getElementById('blockedN'), hudR=document.getElementById('replanN'), hudM=document.getElementById('modeN');
+
+  const speed=20, yawRate=THREE.MathUtils.degToRad(220);
+  const arriveGoal=12, arriveWP=Math.max(4.0, CELL*0.55);
+
+  let goalIdx=0; const goal=()=>CORNERS[goalIdx];
+  function advanceGoal(){ goalIdx=(goalIdx+1)%CORNERS.length; resetProgress(); currentPath=null; pathIdx=0; }
+  const setFlag=g=>targetFlag.position.set(g.x,0,g.z);
+
+  // progress / stuck detection
+  let progressTimer=0, lastDist=Infinity;
+  const STUCK_TIME=2.8, PROG_EPS=2.0, BLOCKED_LIMIT=18;
+  function resetProgress(){ progressTimer=0; lastDist=Infinity; blockedSteps=0; }
+  let blockedSteps=0, blockedTotal=0, replanCount=0;
+
+  // path
+  let currentPath=null, pathIdx=0;
+
+  // bug-mode
+  let mode='path'; // 'path' | 'bug'
+  let bugYaw=null, bugTimer=0, BUG_TIMEOUT=6.0;
+  let spamWindow=0, spamTimer=0;
+  const SPAM_WINDOW=5.0, SPAM_REPLANS=5;
+
+  function replanTo(g){
+    const p=planAStar(robot.position,g);
+    if(p && p.length){ currentPath=p; pathIdx=0; replanCount++; hudR.textContent=String(replanCount); blockedSteps=0; mode='path'; hudM.textContent='path'; }
+    else { // if A* totally fails, enter bug immediately
+      enterBug(g);
+    }
+  }
+  function enterBug(g){
+    mode='bug'; hudM.textContent='bug'; bugTimer=0;
+    // pick tangent around nearest obstacle toward reducing distance
+    const info=nearestObstacleInfo(); if(!info){ mode='path'; return; }
+    const toGoal=yawTo(g);
+    const centerYaw=Math.atan2(info.center.x-robot.position.x, info.center.z-robot.position.z);
+    const left=centerYaw+Math.PI/2, right=centerYaw-Math.PI/2;
+    const pL=robot.position.clone().add(new THREE.Vector3(Math.sin(left),0,Math.cos(left)).multiplyScalar(4));
+    const pR=robot.position.clone().add(new THREE.Vector3(Math.sin(right),0,Math.cos(right)).multiplyScalar(4));
+    const dL=pL.distanceTo(g), dR=pR.distanceTo(g);
+    bugYaw = dL<dR ? left : right;
+    // If immediately colliding, scan small adjustments
+    const scan=scanFreeYaw(bugYaw,4,90,2.5); if(scan!==null) bugYaw=scan;
+  }
+
+  // === Main loop
+  const clock=new THREE.Clock();
+  function animate(){
+    requestAnimationFrame(animate);
+    const dt=clock.getDelta(); controls.update();
+
+    const g=goal(); setFlag(g);
+
+    // choose target point
+    let target=g;
+    if(mode==='path' && currentPath && pathIdx<currentPath.length){
+      target=currentPath[pathIdx];
+      if(robot.position.distanceTo(target)<=arriveWP) pathIdx++;
+      if(pathIdx>=currentPath.length){ currentPath=null; }
+    }
+
+    // turn-then-move
+    const desiredYaw = (mode==='bug') ? bugYaw : yawTo(target);
+    const yawErr = Math.abs(angDelta(desiredYaw, robot.rotation.y));
+    const facingOk = yawErr < THREE.MathUtils.degToRad(15);
+    const dYaw=angDelta(desiredYaw, robot.rotation.y);
+    robot.rotation.y += THREE.MathUtils.clamp(dYaw, -yawRate*dt, yawRate*dt);
+
+    let moved=false;
+    const stepDist=speed*dt;
+
+    if(facingOk){
+      const useYaw=(mode==='bug')?bugYaw:desiredYaw;
+      const tryMove=(angle,scale=1.0)=>{
+        const dir=new THREE.Vector3(Math.sin(angle),0,Math.cos(angle));
+        const np=clampToFloor(robot.position.clone().add(dir.multiplyScalar(stepDist*scale)));
+        if(!wouldCollideAt(np)){ robot.position.copy(np); moved=true; return true; }
+        return false;
+      };
+
+      if(!tryMove(useYaw,1.0)){
+        const around=scanFreeYaw(useYaw,6,180,stepDist*0.9);
+        if(around!==null){ if(tryMove(around,0.9)) robot.rotation.y=around; }
+        if(!moved){ // back off a bit
+          tryMove(useYaw+Math.PI,0.6);
+          robot.rotation.y += THREE.MathUtils.degToRad(8) * Math.sign(Math.random()-.5);
+        }
+      }
+    }
+
+    if(!moved && facingOk){ blockedSteps++; blockedTotal++; hudB.textContent=String(blockedTotal); body.material.color.set(0xffd400); }
+    else body.material.color.set(0xffb300);
+
+    // progress & stuck handling
+    const dGoal=robot.position.distanceTo(g);
+    if(dGoal < lastDist - PROG_EPS){ lastDist=dGoal; progressTimer=0; }
+    else progressTimer += dt;
+
+    // line-of-sight shortcut: if we can see the goal, drop bug/path and go direct
+    if(segmentClear(robot.position,g)){
+      mode='path'; currentPath=null; pathIdx=0; hudM.textContent='direct';
+    }
+
+    // spam detection for entering bug mode
+    spamTimer+=dt; if(spamTimer>SPAM_WINDOW){ spamTimer=0; spamWindow=0; }
+    if(progressTimer>STUCK_TIME || blockedSteps>BLOCKED_LIMIT){
+      spamWindow++;
+      if(spamWindow>=SPAM_REPLANS){ enterBug(g); spamWindow=0; }
+      else replanTo(g);
+      progressTimer=0; lastDist=dGoal; blockedSteps=0;
+    }
+
+    // bug maintenance
+    if(mode==='bug'){
+      bugTimer += dt;
+      // constantly bias bugYaw tangentially around nearest obstacle
+      const info=nearestObstacleInfo();
+      if(info){
+        const cYaw=Math.atan2(info.center.x-robot.position.x, info.center.z-robot.position.z);
+        const left=cYaw+Math.PI/2, right=cYaw-Math.PI/2;
+        // keep turning slightly toward chosen hand
+        const hand = (angDelta(bugYaw,left) < angDelta(bugYaw,right)) ? +1 : -1;
+        bugYaw += THREE.MathUtils.degToRad(6) * hand * dt;
+        const scan=scanFreeYaw(bugYaw,6,60,stepDist*0.8); if(scan!==null) bugYaw=scan;
+      }
+      // exit bug if LOS regained or timeout
+      if(segmentClear(robot.position,g) || bugTimer>BUG_TIMEOUT){ mode='path'; hudM.textContent='path'; bugTimer=0; replanTo(g); }
+    }
+
+    // goal reached?
+    if(dGoal<=arriveGoal){ advanceGoal(); }
+
+    renderer.render(scene,camera);
+  }
+  animate();
+
+  addEventListener('resize', ()=>{ camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+  </script>
+</body>
+</html>
